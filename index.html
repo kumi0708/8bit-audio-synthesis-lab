@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>フーリエ変換とファミコン音楽</title>
+<meta name="description" content="ファミコンの音源回路（2A03 APU）をブラウザで再現し、デューティ比を2ビットで切り替えたときの倍音の変化を、理論値とFFT実測で見比べるインタラクティブな解説。">
+<meta property="og:title" content="フーリエ変換とファミコン音楽 — 8bit Audio Synthesis Lab">
+<meta property="og:description" content="2ビットで音色が変わる理由を、鳴らして、波形とスペクトルで見る。">
+<meta property="og:image" content="docs/images/screenshot-hero.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%237d1a26'/%3E%3Cpath d='M2 11h3V4h3v7h3V4h3' fill='none' stroke='%23ffcf3a' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DotGothic16&family=Noto+Sans+JP:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="hero">
+  <canvas id="hero" aria-label="ドット絵: 丘の上のブラウン管テレビ、音源チップのマスコット、ゲーム機。再生中はテレビに実際の波形が映る"></canvas>
+  <div class="window">
+    <h1>フーリエ変換と<br>ファミコン音楽</h1>
+    <p>限られたビットで生まれた豊かな音色。音源回路をブラウザの中で再現し、2ビットで音色が変わる理由を、鳴らして・波形とスペクトルで見ます。</p>
+    <div class="spec">
+      <span><b>8bit</b>CPU 約1.79MHz</span>
+      <span><b>2KB</b>メインRAM</span>
+      <span><b>5ch</b>パルス×2・三角・ノイズ・DPCM</span>
+    </div>
+  </div>
+</header>
+
+<nav class="scroll" aria-label="ページ内リンク">
+  <a href="#lab">音源ラボ</a>
+  <a href="#duty">4つのデューティ比</a>
+  <a href="#song">4チャンネルで演奏</a>
+  <a href="#fixes">よくある誤解</a>
+  <a href="#how">仕組み</a>
+  <a href="https://github.com/kumi0708/8bit-audio-synthesis-lab">GitHub</a>
+</nav>
+
+<main>
+<section class="band" id="lab">
+  <div class="wrap">
+    <h2>音源ラボ：レジスタを書き換えて、音と倍音を確かめる</h2>
+    <div class="lab">
+      <div class="card ctl">
+        <div class="lbl">チャンネル</div>
+        <div class="seg three" id="chSeg">
+          <button id="ch-pulse" data-ch="pulse">パルス波</button>
+          <button id="ch-tri" data-ch="tri">三角波</button>
+          <button id="ch-noise" data-ch="noise">ノイズ</button>
+        </div>
+
+        <div id="pulseOnly">
+          <div class="lbl">デューティ比（レジスタの D ビット）</div>
+          <div class="seg" id="dutySeg"></div>
+        </div>
+
+        <div id="pitchBox">
+          <div class="lbl">音の高さ</div>
+          <div class="seg" id="noteSeg"></div>
+        </div>
+
+        <div id="noiseBox" hidden>
+          <div class="lbl">ノイズの周期（$400E の下位4ビット）：<span id="npv" class="hex">8</span></div>
+          <input type="range" id="nperiod" min="0" max="15" value="8" aria-label="ノイズの周期">
+          <div class="seg two">
+            <button id="nmode-0" data-m="0">長周期（ザー）</button>
+            <button id="nmode-1" data-m="1">短周期（ビー）</button>
+          </div>
+        </div>
+
+        <div class="lbl" id="regTitle">制御レジスタ $4000（ビットをクリック）</div>
+        <div class="reg" id="reg"></div>
+        <p class="regnote" id="regNote"></p>
+        <div class="lenbar" title="長さカウンタ"><i id="lenFill"></i></div>
+
+        <button id="play" class="big" aria-pressed="false">▶ 鳴らす</button>
+        <p class="hint">音が出ます。音量にご注意ください。</p>
+      </div>
+
+      <div class="card view">
+        <div class="pane">
+          <div class="vhead"><h3>時間波形（理論・2周期）</h3><p id="timer"></p></div>
+          <svg id="wave" height="130" role="img" aria-label="時間波形"></svg>
+        </div>
+        <div class="pane">
+          <div class="vhead"><h3 id="specTitle">倍音の強さ（基本波＝1）</h3><p id="specKey">棒＝理論値 ◆＝実測</p></div>
+          <svg id="spec" height="210" role="img" aria-label="倍音スペクトル"></svg>
+          <p class="verdict" id="verdict"></p>
+        </div>
+        <div class="pane">
+          <div class="vhead"><h3>オシロスコープ（エミュレータの実際の出力）</h3><p id="scopeNote">停止中</p></div>
+          <canvas id="labScope" height="110"></canvas>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band paper" id="duty">
+  <div class="wrap">
+    <h2>n 次倍音が消えるのは、n × デューティ比 が整数になるとき</h2>
+    <div class="formula">n次倍音の強さ ∝ |sin(nπd)| ÷ n</div>
+    <p>パルス波をフーリエ級数に展開すると、各倍音の強さは上の式になります。sin(nπd) がゼロになる次数はまるごと消える。50% なら偶数次、25% なら4の倍数、12.5% なら8の倍数。消える「穴」の位置と、低い次数がどれだけ強く残るかが音色の違いです。</p>
+    <div class="grid4" id="grid4"></div>
+  </div>
+</section>
+
+<section class="band dark" id="song">
+  <div class="wrap">
+    <h2>4チャンネルで演奏：楽譜は「演奏情報」だけ</h2>
+    <p>オリジナル曲「はじまりの丘」。サウンドドライバが1/60秒ごとに楽譜を読み、レジスタに値を書き込みます。録音した波形は1バイトも使っていません。演奏中にパルス波のデューティ比を切り替えたり、チャンネルを消したりしてみてください。</p>
+    <div class="songbar">
+      <button id="songPlay" class="big" aria-pressed="false">▶ 演奏する</button>
+      <div class="prog"><div class="progfill" id="songProg"></div><span id="songPos">小節 1 / 8</span></div>
+    </div>
+    <div class="tracks" id="tracks"></div>
+    <div class="songgrid">
+      <div class="card">
+        <div class="vhead"><h3>レジスタモニタ $4000〜$400F</h3><p>毎フレーム書き換わる16バイト</p></div>
+        <div class="regmon" id="regmon"></div>
+      </div>
+      <div class="card">
+        <div class="vhead"><h3>スペクトル（全体の出力をFFT）</h3><p>50Hz〜12kHz・対数軸</p></div>
+        <canvas id="songSpec" height="220"></canvas>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band fix" id="fixes">
+  <div class="wrap">
+    <h2>よくある説明で直したほうがよい3点</h2>
+    <div class="fixes">
+      <div>
+        <h3>25% は「偶数次も含む」だけでは不十分</h3>
+        <p>2・6・10次などの偶数次は含みますが、<b>4・8・12次（4の倍数）は完全に消えます</b>。強さは 1, 0.71, 0.33, 0, 0.20, 0.24, 0.14, 0 …。</p>
+      </div>
+      <div>
+        <h3>1, 0.5, 0.33, 0.25 … と減る棒グラフは別の波</h3>
+        <p>なだらかに 1/n で減る並びは「のこぎり波」のもの。25% パルス波では2次が 0.71 と強く、4次と8次はゼロになります。</p>
+      </div>
+      <div>
+        <h3>75% は 25% の上下反転</h3>
+        <p>振幅スペクトルは完全に同じで、位相が180°ずれるだけ（ほかに直流成分が違う）。人の耳には区別がつかないので、実質の音色は 12.5% / 25% / 50% の3種類です。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band dark" id="how">
+  <div class="wrap">
+    <h2>このページの中で起きていること</h2>
+    <ol class="flow">
+      <li><b>楽譜データ</b><span>音名と長さの並び（song.js）</span></li>
+      <li><b>サウンドドライバ</b><span>60Hzで楽譜を読み、レジスタへ書く</span></li>
+      <li><b>APUレジスタ</b><span>$4000〜$4017 の各ビット</span></li>
+      <li><b>APUエミュレータ</b><span>1.79MHzで回る分周器・シーケンサ・LFSR</span></li>
+      <li><b>非線形ミキサ</b><span>実機の抵抗ラダーの近似式＋フィルタ</span></li>
+      <li><b>Web Audio</b><span>AnalyserNode でFFT → 画面へ</span></li>
+    </ol>
+    <div class="chs">
+      <div class="ch"><h3>パルス波 ×2</h3><p>8段シーケンサの1/8〜4/8がON。デューティ比4種、音量16段階、エンベロープ、長さカウンタ。</p></div>
+      <div class="ch"><h3>三角波</h3><p>32段の階段。音量調節はなく、線形カウンタで長さを決める。奇数次だけが 1/n² で弱まる丸い音。</p></div>
+      <div class="ch"><h3>ノイズ</h3><p>15ビットの線形帰還シフトレジスタ。帰還位置の違いで長周期（ザー）と短周期（ビー）。</p></div>
+      <div class="ch"><h3>DPCM</h3><p>1ビット差分で記録した短いサンプルの再生。このページでは未実装。</p></div>
+    </div>
+    <div class="sum">
+      <div><b>2ビット・4通り</b><p>12.5% / 25% / 50% / 75%。ただし 75% は 25% と同じ音色に聞こえる。</p></div>
+      <div><b>64KB</b><p>初代ドラゴンクエストのカセット容量。音楽は録音ではなく演奏データとして持ち、音源回路がその場で波を作っていた。</p></div>
+      <div><b>計算はしていない</b><p>ファミコン自体はフーリエ変換を計算していない。フーリエ変換は、音色がなぜ違って聞こえるかを説明する道具。</p></div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="band">
+  <div class="wrap">
+    <p>音は AudioWorklet 上の APU エミュレータ（CPUサイクル単位）で合成しています。DPCM とスイープは未実装です。ゲーム機のイラストは特定の製品ではない汎用のデザインです。</p>
+    <p><a href="https://github.com/kumi0708/8bit-audio-synthesis-lab">ソースコードと技術解説（GitHub）</a></p>
+  </div>
+</footer>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
